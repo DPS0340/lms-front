@@ -6,6 +6,7 @@ import { getUserRole } from '@/lib/supabase/get-user-role'
 import { revalidatePath } from 'next/cache'
 import { sendEmail } from '@/lib/email/send'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { reconcileAccessCutoff } from '@/lib/billing/access-cutoff'
 
 // Fallback plan limits (used if platform_plans table query fails)
 const PLAN_LIMITS_FALLBACK: Record<string, number> = {
@@ -185,6 +186,21 @@ export async function createCourse(courseData: CourseFormData) {
   if (error) {
     console.error('Failed to create course:', error)
     throw new Error(`Failed to create course: ${error.message}`)
+  }
+
+  // The course row now exists, so the tenant's course count has changed —
+  // reconcile the access cutoff at the moment usage moves rather than waiting up
+  // to 24h for the nightly sweep (issue #513). `checkCourseLimit` above blocks at
+  // `currentCount < limit` and counts *all* courses, while
+  // `computePlanLimitViolations` flags at `>` and counts only non-archived ones,
+  // so a legitimate creation normally produces no violation; this call exists to
+  // catch the cases where those two independent limit computations drift, and to
+  // clear a stale cutoff once a tenant drops back under its limit.
+  // Non-blocking: reconciliation must never fail a course that was already created.
+  try {
+    await reconcileAccessCutoff(adminClient, tenantId)
+  } catch (cutoffErr) {
+    console.error('Failed to reconcile access cutoff after course creation:', cutoffErr)
   }
 
   revalidatePath('/dashboard/teacher/courses')
